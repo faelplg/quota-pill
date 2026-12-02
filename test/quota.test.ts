@@ -16,7 +16,7 @@ import {
   sessionCookie,
 } from "../src/adapters/cursor.ts";
 import { evaluateAlerts } from "../src/alerts.ts";
-import type { HarnessReport } from "../src/types.ts";
+import { worstPct, type HarnessReport } from "../src/types.ts";
 
 const now = new Date("2026-10-10T03:00:00Z");
 
@@ -424,7 +424,7 @@ describe("cursor", () => {
     ]);
   });
 
-  test("falls back to team on-demand when individual has no limit", () => {
+  test("shows individual unlimited spend instead of the pooled budget", () => {
     const { windows } = parseCursor({
       summary: {
         membershipType: "enterprise",
@@ -438,10 +438,129 @@ describe("cursor", () => {
       },
       period: {},
     });
-    expect(windows.map((w) => [w.id, w.detail, Math.round(w.usedPct)])).toEqual([
+    expect(windows.map((w) => [w.id, w.detail, w.usedPct === null ? null : Math.round(w.usedPct)])).toEqual([
       ["plan", "$0.00/$1.00", 100],
-      ["extra", "$30.00/$40.00", 25],
+      ["extra", "$0.10 spent - no limit", null],
     ]);
+  });
+
+  test("uses individual period budget before pooled summary and period values", () => {
+    const report = parseCursor({
+      summary: { teamUsage: { onDemand: { enabled: true, limit: 10000, used: 100 } } },
+      period: { spendLimitUsage: {
+        individualLimit: 5000, individualUsed: 2000, individualRemaining: 3000,
+        pooledLimit: 10000, pooledUsed: 100, pooledRemaining: 9900, limitType: "individual",
+      } },
+    });
+    expect(report.windows).toEqual([
+      { id: "extra", label: "Extra", usedPct: 40, informational: true,
+        detail: "$30.00/$50.00", resetsAt: undefined },
+    ]);
+  });
+
+  test("keeps usable summary values and falls back for malformed buckets", () => {
+    const period = { spendLimitUsage: { individualLimit: 5000, individualRemaining: 3000 } };
+    expect(parseCursor({ summary: { individualUsage: {
+      onDemand: { enabled: true, limit: 1000, used: 100 },
+    } }, period }).windows[0]?.detail).toBe("$9.00/$10.00");
+    for (const limit of [undefined, -1, NaN, Infinity]) {
+      expect(parseCursor({ summary: { individualUsage: {
+        onDemand: { enabled: true, limit, used: 100 },
+      } }, period }).windows[0]?.detail).toBe("$30.00/$50.00");
+    }
+  });
+
+  test("supports unlimited period spend, zero caps and pooled fallback", () => {
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      individualLimit: null, individualUsed: 750, limit: 10000, used: 5000,
+    } } }).windows[0]).toMatchObject({ usedPct: null, detail: "$7.50 spent - no limit" });
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      individualLimit: 0, individualUsed: 0, individualRemaining: 0,
+      limit: 10000, used: 5000,
+    } } }).windows).toEqual([]);
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      pooledLimit: 10000, pooledUsed: 2500, pooledRemaining: 7500,
+    } } }).windows[0]).toMatchObject({ usedPct: 25, detail: "$75.00/$100.00" });
+  });
+
+  const grant = { totalCents: "1000", remainingCents: "250", expiresAtMs: "1893456000000", displayName: "Promo" };
+
+  test("aggregates active grants and drops invalid siblings individually", () => {
+    const report = parseCursor({ summary: {}, period: {}, now, grants: { grants: [
+      grant, { ...grant, totalCents: 2000, remainingCents: 1000 },
+      null, {}, { ...grant, expiresAtMs: now.getTime() },
+      { ...grant, totalCents: "NaN" }, { ...grant, remainingCents: -1 },
+      { ...grant, remainingCents: 1001 }, { ...grant, totalCents: true },
+      { ...grant, expiresAtMs: "" }, { ...grant, totalCents: "9007199254740993" },
+    ] } });
+    expect(report.windows).toEqual([
+      { id: "credits", label: "Credits", usedPct: (1 - 1250 / 3000) * 100,
+        informational: true, detail: "$12.50/$30.00" },
+    ]);
+  });
+
+  test("omits missing and malformed grants while preserving usage", () => {
+    for (const grants of [undefined, null, [], {}, { grants: null }, { grants: {} }, { grants: [null] }]) {
+      const report = parseCursor({ summary: { individualUsage: {
+        plan: { enabled: true, totalPercentUsed: 30 },
+      } }, period: {}, grants, now });
+      expect(report.status).toBe("ok");
+      expect(report.windows.map(w => w.id)).toEqual(["plan"]);
+    }
+  });
+
+  test("does not let extra balances drive the headline or alerts", () => {
+    const parsed = parseCursor({ summary: { individualUsage: {
+      plan: { enabled: true, totalPercentUsed: 30 },
+      onDemand: { enabled: true, limit: 1000, used: 990 },
+    } }, period: {}, grants: { grants: [{ ...grant, remainingCents: 0 }] }, now });
+    const report: HarnessReport = { ...parsed, harness: "cursor", name: "Cursor", short: "CU" };
+    expect(worstPct(report)).toBe(30);
+    expect(evaluateAlerts([report], {}).alerts).toEqual([]);
+    const onlyExtra = { ...report, windows: report.windows.filter(w => w.id !== "plan") };
+    expect(worstPct(onlyExtra)).toBeUndefined();
+    expect(evaluateAlerts([{ ...report, windows: [{ id: "extra", label: "Extra", usedPct: null }] }], {}).alerts).toEqual([]);
+    expect(evaluateAlerts([{ ...report, windows: [{ id: "plan", label: "Plan", usedPct: 96 }] }], {}).alerts).toHaveLength(1);
+  });
+
+  test("fetches grants with bearer authentication and fails softly", async () => {
+    const realFetch = globalThis.fetch;
+    try {
+      for (const result of ["ok", "http", "redirect", "network", "json", "malformed"]) {
+        const requests: { url: string; init?: RequestInit }[] = [];
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          const headers = new Headers(init?.headers);
+          if (url.startsWith("https://cursor.com/")) {
+            expect(headers.get("Authorization")).toBeNull();
+            return Response.json(url.endsWith("usage-summary")
+              ? { individualUsage: { plan: { enabled: true, totalPercentUsed: 30 } } } : {});
+          }
+          requests.push({ url, init });
+          if (result === "network") throw new Error("offline");
+          if (result === "http") return new Response(null, { status: 403 });
+          if (result === "redirect") return new Response(null, { status: 302, headers: { Location: "https://example.com" } });
+          if (result === "json") return new Response("not json");
+          return Response.json(result === "ok" ? { grants: [grant] } : { grants: "invalid" });
+        }) as typeof fetch;
+        const report = await collectCursor("fixture-cookie", "fixture-token");
+        expect(requests).toHaveLength(1);
+        const { url, init } = requests[0]!;
+        const headers = new Headers(init?.headers);
+        expect(url).toBe("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance");
+        expect(headers.get("Authorization")).toBe("Bearer fixture-token");
+        expect(headers.get("Cookie")).toBeNull();
+        expect(headers.get("Content-Type")).toBe("application/json");
+        expect(headers.get("Connect-Protocol-Version")).toBe("1");
+        expect(init?.method).toBe("POST");
+        expect(init?.body).toBe("{}");
+        expect(init?.redirect).toBe("manual");
+        expect(report.status).toBe("ok");
+        expect(report.windows.map(w => w.id)).toEqual(result === "ok" ? ["plan", "credits"] : ["plan"]);
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 
   test("prefers included spend over the weighted model percentage", () => {
@@ -479,7 +598,7 @@ describe("cursor", () => {
       return new Response("bad request", { status: 400 });
     }) as typeof fetch;
     try {
-      const report = await collectCursor("WorkosCursorSessionToken=x");
+      const report = await collectCursor("WorkosCursorSessionToken=x", "fixture-token");
       expect(report.windows.map((w) => [w.id, w.usedPct, w.detail])).toEqual([["plan", 30, "$14.00/$20.00"]]);
     } finally {
       globalThis.fetch = realFetch;
@@ -489,6 +608,11 @@ describe("cursor", () => {
   test("omits windows when the plan is unlimited", () => {
     const report = parseCursor({ summary: { isUnlimited: true, membershipType: "ultra" }, period: {} });
     expect(report).toMatchObject({ plan: "Ultra", windows: [], message: "Unlimited plan." });
+  });
+
+  test("keeps credit grants on unlimited plans", () => {
+    expect(parseCursor({ summary: { isUnlimited: true }, period: {}, grants: { grants: [grant] }, now })
+      .windows.map(w => w.id)).toEqual(["credits"]);
   });
 
   test("builds the WorkosCursorSessionToken cookie from the JWT sub", () => {
@@ -545,6 +669,10 @@ describe("cursor", () => {
   test("the collector fails soft when no Cursor session exists", async () => {
     const home = await mkdtemp(join(tmpdir(), "quota-pill-cursor-empty-"));
     try {
+      // HOME does not isolate the macOS Keychain. Stub security as well.
+      const tools = join(home, "tools");
+      await mkdir(tools);
+      await writeFile(join(tools, "security"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       const cli = join(import.meta.dir, "..", "src", "cli.ts");
       const child = Bun.spawn([process.execPath, cli, "--only", "cursor", "--no-alerts"], {
         env: {
@@ -552,6 +680,7 @@ describe("cursor", () => {
           HOME: home,
           XDG_CONFIG_HOME: join(home, "xdg-config"),
           APPDATA: join(home, "appdata"),
+          PATH: tools,
         },
         stdout: "pipe",
       });

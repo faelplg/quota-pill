@@ -7,6 +7,7 @@ import { clampPct, UnavailableError, type Adapter, type QuotaWindow } from "../t
 
 const USAGE_SUMMARY_URL = "https://cursor.com/api/usage-summary";
 const CURRENT_PERIOD_URL = "https://cursor.com/api/dashboard/get-current-period-usage";
+const CREDIT_GRANTS_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance";
 const ORIGIN = "https://cursor.com";
 const AUTH_KEY = "cursorAuth/accessToken";
 const NO_SESSION =
@@ -45,6 +46,18 @@ export interface CurrentPeriodUsage {
   billingCycleStart?: string;
   billingCycleEnd?: string;
   enabled?: boolean;
+  spendLimitUsage?: {
+    individualLimit?: number | null;
+    individualUsed?: number;
+    individualRemaining?: number;
+    limit?: number | null;
+    used?: number;
+    remaining?: number;
+    pooledLimit?: number | null;
+    pooledUsed?: number;
+    pooledRemaining?: number;
+    limitType?: string;
+  };
   planUsage?: {
     /** Cents; when present, the dashboard's included meter is includedSpend / limit. */
     includedSpend?: number;
@@ -264,40 +277,125 @@ function planWindow(plan: UsageBucket | undefined, resetsAt: Date | undefined): 
   };
 }
 
+function amount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function onDemandWindow(bucket: UsageBucket | undefined, resetsAt: Date | undefined): QuotaWindow | undefined {
   if (!bucket?.enabled) return undefined;
-  const limit = bucket.limit;
-  if (limit == null || limit <= 0) return undefined;
-  const used = bucket.used ?? 0;
-  const remaining = bucket.remaining ?? Math.max(0, limit - used);
+  const { limit, used, remaining } = bucket;
+  if (limit === null && amount(used)) {
+    return {
+      id: "extra",
+      label: "Extra",
+      usedPct: null,
+      informational: true,
+      resetsAt,
+      detail: `${usdFromCents(used)} spent - no limit`,
+    };
+  }
+  if (!amount(limit) || limit === 0 || (!amount(used) && !amount(remaining))) return undefined;
+  const spent = amount(used) ? used : Math.max(0, limit - remaining!);
+  const left = amount(remaining) ? remaining : Math.max(0, limit - spent);
   return {
     id: "extra",
     label: "Extra",
-    usedPct: clampPct((used / limit) * 100),
+    usedPct: clampPct((spent / limit) * 100),
+    informational: true,
     resetsAt,
-    detail: `${usdFromCents(remaining)}/${usdFromCents(limit)}`,
+    detail: `${usdFromCents(left)}/${usdFromCents(limit)}`,
+  };
+}
+
+function periodBudget(period: CurrentPeriodUsage, individual: boolean): UsageBucket | undefined {
+  const usage = period.spendLimitUsage;
+  if (!usage) return undefined;
+  if (individual) {
+    return {
+      enabled: true,
+      limit: usage.individualLimit,
+      used: usage.individualUsed,
+      remaining: usage.individualRemaining,
+    };
+  }
+  return {
+    enabled: true,
+    limit: usage.pooledLimit !== undefined ? usage.pooledLimit : usage.limit,
+    used: usage.pooledUsed ?? usage.used,
+    remaining: usage.pooledRemaining ?? usage.remaining,
+  };
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Connect JSON may encode int64 as decimal strings. Reject lossy or coerced values. */
+function int64(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value))) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+}
+
+function grantsWindow(response: unknown, now: Date): QuotaWindow | undefined {
+  if (!record(response) || !Array.isArray(response.grants)) return undefined;
+  let total = 0;
+  let remaining = 0;
+  for (const grant of response.grants) {
+    if (!record(grant)) continue;
+    const cap = int64(grant.totalCents);
+    const left = int64(grant.remainingCents);
+    const expiry = int64(grant.expiresAtMs);
+    if (cap === undefined || cap === 0 || left === undefined || left > cap ||
+        expiry === undefined || expiry <= now.getTime() || expiry > 8.64e15) continue;
+    if (!Number.isSafeInteger(total + cap) || !Number.isSafeInteger(remaining + left)) continue;
+    total += cap;
+    remaining += left;
+  }
+  if (!total) return undefined;
+  return {
+    id: "credits",
+    label: "Credits",
+    usedPct: clampPct((1 - remaining / total) * 100),
+    informational: true,
+    detail: `${usdFromCents(remaining)}/${usdFromCents(total)}`,
   };
 }
 
 /** Amounts in the summary are cents. */
-export function parseCursor({ summary, period }: { summary: UsageSummary; period: CurrentPeriodUsage }) {
+export function parseCursor({ summary, period, grants, now = new Date() }: {
+  summary: UsageSummary; period: CurrentPeriodUsage; grants?: unknown; now?: Date;
+}) {
   const planName = summary.membershipType
     ? PLANS[summary.membershipType] ?? titleCase(summary.membershipType)
     : undefined;
-  if (summary.isUnlimited) {
-    return { status: "ok" as const, plan: planName, windows: [] as QuotaWindow[], message: "Unlimited plan." };
-  }
 
   const resetsAt = summary.billingCycleEnd ? new Date(summary.billingCycleEnd) : undefined;
   const windows: QuotaWindow[] = [];
-  const plan = periodWindow(period) ?? planWindow(summary.individualUsage?.plan, resetsAt);
+  const plan = summary.isUnlimited ? undefined : periodWindow(period) ?? planWindow(summary.individualUsage?.plan, resetsAt);
   if (plan) windows.push(plan);
 
-  const extra = onDemandWindow(summary.individualUsage?.onDemand, resetsAt)
-    ?? onDemandWindow(summary.teamUsage?.onDemand, resetsAt);
+  const periodResetsAt = epochMs(period.billingCycleEnd) ?? resetsAt;
+  // Individual budgets take precedence even when only the period reports them.
+  const individual = summary.individualUsage?.onDemand;
+  const individualPeriod = periodBudget(period, true);
+  const individualDisabled = (individual?.enabled && individual.limit === 0) || individualPeriod?.limit === 0;
+  const extra = onDemandWindow(individual, resetsAt)
+    ?? onDemandWindow(individualPeriod, periodResetsAt)
+    ?? (individualDisabled
+      ? undefined
+      : onDemandWindow(summary.teamUsage?.onDemand, resetsAt)
+        ?? onDemandWindow(periodBudget(period, false), periodResetsAt));
   if (extra) windows.push(extra);
 
-  return { status: "ok" as const, plan: planName, windows };
+  const credits = grantsWindow(grants, now);
+  if (credits) windows.push(credits);
+  return {
+    status: "ok" as const,
+    plan: planName,
+    windows,
+    ...(summary.isUnlimited && !windows.length ? { message: "Unlimited plan." } : {}),
+  };
 }
 
 function titleCase(value: string): string {
@@ -340,13 +438,28 @@ export function fetchCurrentPeriodUsage(cookie: string): Promise<CurrentPeriodUs
   });
 }
 
-/** The summary alone still yields a report, so a failing period request only drops its window. */
-export async function collectCursor(cookie: string) {
-  const [summary, period] = await Promise.all([
+/** Use the raw token only at this fixed Cursor URL; never follow redirects. */
+async function fetchCreditGrants(accessToken: string): Promise<unknown> {
+  const response = await fetch(CREDIT_GRANTS_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1" },
+    body: "{}",
+    redirect: "manual",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error("Cursor credit grants unavailable.");
+  return response.json();
+}
+
+/** Supplemental requests fail independently, preserving the summary report. */
+export async function collectCursor(cookie: string, accessToken: string) {
+  const [summary, period, grants] = await Promise.all([
     fetchUsageSummary(cookie),
     fetchCurrentPeriodUsage(cookie).catch((): CurrentPeriodUsage => ({})),
+    fetchCreditGrants(accessToken).catch(() => undefined),
   ]);
-  return parseCursor({ summary, period });
+  return parseCursor({ summary, period, grants });
 }
 
 export const cursor: Adapter = {
@@ -358,6 +471,6 @@ export const cursor: Adapter = {
     if (!token) throw new UnavailableError(NO_SESSION);
     const cookie = sessionCookie(token);
     if (!cookie) throw new UnavailableError(NO_SESSION);
-    return collectCursor(cookie);
+    return collectCursor(cookie, token);
   },
 };

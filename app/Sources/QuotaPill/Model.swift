@@ -8,7 +8,8 @@ enum ReportStatus: String, Decodable {
 struct QuotaWindow: Decodable, Identifiable, Equatable {
     let id: String
     let label: String
-    let usedPct: Double
+    let usedPct: Double?
+    let informational: Bool?
     let resetsAt: Date?
     let detail: String?
 }
@@ -27,7 +28,7 @@ struct HarnessReport: Decodable, Identifiable, Equatable {
 
     var worstPct: Double? {
         guard status == .ok else { return nil }
-        return windows.map(\.usedPct).max()
+        return windows.filter { $0.informational != true }.compactMap(\.usedPct).max()
     }
 }
 
