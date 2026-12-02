@@ -35,7 +35,7 @@ export function evaluateAlerts(reports: HarnessReport[], previous: AlertState) {
       continue;
     }
     for (const window of report.windows) {
-      if (window.informational || window.usedPct === null) continue;
+      if (window.creditBalance || window.usedPct === null) continue;
       const usedPct = window.usedPct;
       const key = cycleKey(report.harness, window.id, window.resetsAt);
       const notified = previous[key] ?? 0;

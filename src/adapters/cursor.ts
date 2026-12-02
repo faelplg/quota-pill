@@ -281,49 +281,68 @@ function amount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function onDemandWindow(bucket: UsageBucket | undefined, resetsAt: Date | undefined): QuotaWindow | undefined {
+function onDemandWindow(
+  bucket: UsageBucket | undefined, resetsAt: Date | undefined, allowOmittedSpend = true,
+): QuotaWindow | undefined {
   if (!bucket?.enabled) return undefined;
   const { limit, used, remaining } = bucket;
-  if (limit === null && amount(used)) {
+  if ((used !== undefined && !amount(used)) || (remaining != null && !amount(remaining))) return undefined;
+  if (!allowOmittedSpend && used === undefined && remaining == null) return undefined;
+  if (limit === null) {
+    if (!allowOmittedSpend && used === undefined) return undefined;
     return {
       id: "extra",
       label: "Extra",
       usedPct: null,
-      informational: true,
       resetsAt,
-      detail: `${usdFromCents(used)} spent - no limit`,
+      detail: `${usdFromCents(used ?? 0)} spent - no limit`,
     };
   }
-  if (!amount(limit) || limit === 0 || (!amount(used) && !amount(remaining))) return undefined;
-  const spent = amount(used) ? used : Math.max(0, limit - remaining!);
+  if (!amount(limit) || limit === 0) return undefined;
+  const spent = used ?? (remaining != null ? Math.max(0, limit - remaining) : 0);
   const left = amount(remaining) ? remaining : Math.max(0, limit - spent);
   return {
     id: "extra",
     label: "Extra",
     usedPct: clampPct((spent / limit) * 100),
-    informational: true,
     resetsAt,
     detail: `${usdFromCents(left)}/${usdFromCents(limit)}`,
   };
 }
 
-function periodBudget(period: CurrentPeriodUsage, individual: boolean): UsageBucket | undefined {
+function extraWindow(
+  summary: UsageSummary, period: CurrentPeriodUsage, resetsAt: Date | undefined,
+): QuotaWindow | undefined {
+  const individual = summary.individualUsage?.onDemand;
+  const team = summary.teamUsage?.onDemand;
+  // An explicit summary cap of zero is authoritative over stale period values.
+  if (individual?.enabled && individual.limit === 0) return undefined;
   const usage = period.spendLimitUsage;
-  if (!usage) return undefined;
-  if (individual) {
-    return {
-      enabled: true,
-      limit: usage.individualLimit,
-      used: usage.individualUsed,
-      remaining: usage.individualRemaining,
-    };
+  const type = usage?.limitType;
+  const pooled = type === "team" || type === "pooled";
+  const individualType = type === "individual";
+  const individualAllowed = individual?.enabled !== false;
+  const teamAllowed = team?.enabled !== false && !(team?.enabled && team.limit === 0);
+  const periodResetsAt = epochMs(period.billingCycleEnd) ?? resetsAt;
+  const periodBudgetWindow = (limit: UsageBucket["limit"], used?: number, remaining?: number) =>
+    onDemandWindow({ enabled: true, limit, used, remaining }, periodResetsAt, false);
+  // Keep each namespace intact. Generic fields only inherit scope from limitType.
+  const generic = () => periodBudgetWindow(usage?.limit, usage?.used, usage?.remaining);
+  if (individualAllowed) {
+    const window = onDemandWindow(individual, resetsAt)
+      ?? (!pooled ? periodBudgetWindow(usage?.individualLimit, usage?.individualUsed, usage?.individualRemaining) : undefined)
+      ?? (individualType ? generic() : undefined);
+    if (window) return window;
+    if (!pooled && (usage?.individualLimit === 0 || individualType && usage?.limit === 0)) return undefined;
   }
-  return {
-    enabled: true,
-    limit: usage.pooledLimit !== undefined ? usage.pooledLimit : usage.limit,
-    used: usage.pooledUsed ?? usage.used,
-    remaining: usage.pooledRemaining ?? usage.remaining,
-  };
+  if (teamAllowed) {
+    const window = onDemandWindow(team, resetsAt)
+      ?? periodBudgetWindow(usage?.pooledLimit, usage?.pooledUsed, usage?.pooledRemaining)
+      ?? (pooled ? generic() : undefined);
+    if (window) return window;
+  }
+  // Without a scope, generic data must not override an explicit disablement.
+  return !pooled && !individualType && individualAllowed && teamAllowed ? generic() : undefined;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -344,10 +363,12 @@ function grantsWindow(response: unknown, now: Date): QuotaWindow | undefined {
   for (const grant of response.grants) {
     if (!record(grant)) continue;
     const cap = int64(grant.totalCents);
-    const left = int64(grant.remainingCents);
+    // Proto3 JSON can omit a scalar int64 whose value is zero.
+    const left = grant.remainingCents === undefined ? 0 : int64(grant.remainingCents);
+    const nonExpiring = grant.expiresAtMs === undefined || grant.expiresAtMs === null;
     const expiry = int64(grant.expiresAtMs);
-    if (cap === undefined || cap === 0 || left === undefined || left > cap ||
-        expiry === undefined || expiry <= now.getTime() || expiry > 8.64e15) continue;
+    if (cap === undefined || cap === 0 || left === undefined || left > cap) continue;
+    if (!nonExpiring && (expiry === undefined || expiry <= now.getTime() || expiry > 8.64e15)) continue;
     if (!Number.isSafeInteger(total + cap) || !Number.isSafeInteger(remaining + left)) continue;
     total += cap;
     remaining += left;
@@ -357,7 +378,7 @@ function grantsWindow(response: unknown, now: Date): QuotaWindow | undefined {
     id: "credits",
     label: "Credits",
     usedPct: clampPct((1 - remaining / total) * 100),
-    informational: true,
+    creditBalance: true,
     detail: `${usdFromCents(remaining)}/${usdFromCents(total)}`,
   };
 }
@@ -375,17 +396,7 @@ export function parseCursor({ summary, period, grants, now = new Date() }: {
   const plan = summary.isUnlimited ? undefined : periodWindow(period) ?? planWindow(summary.individualUsage?.plan, resetsAt);
   if (plan) windows.push(plan);
 
-  const periodResetsAt = epochMs(period.billingCycleEnd) ?? resetsAt;
-  // Individual budgets take precedence even when only the period reports them.
-  const individual = summary.individualUsage?.onDemand;
-  const individualPeriod = periodBudget(period, true);
-  const individualDisabled = (individual?.enabled && individual.limit === 0) || individualPeriod?.limit === 0;
-  const extra = onDemandWindow(individual, resetsAt)
-    ?? onDemandWindow(individualPeriod, periodResetsAt)
-    ?? (individualDisabled
-      ? undefined
-      : onDemandWindow(summary.teamUsage?.onDemand, resetsAt)
-        ?? onDemandWindow(periodBudget(period, false), periodResetsAt));
+  const extra = extraWindow(summary, period, resetsAt);
   if (extra) windows.push(extra);
 
   const credits = grantsWindow(grants, now);
@@ -394,7 +405,7 @@ export function parseCursor({ summary, period, grants, now = new Date() }: {
     status: "ok" as const,
     plan: planName,
     windows,
-    ...(summary.isUnlimited && !windows.length ? { message: "Unlimited plan." } : {}),
+    ...(summary.isUnlimited ? { message: "Unlimited plan." } : {}),
   };
 }
 
@@ -453,24 +464,24 @@ async function fetchCreditGrants(accessToken: string): Promise<unknown> {
 }
 
 /** Supplemental requests fail independently, preserving the summary report. */
-export async function collectCursor(cookie: string, accessToken: string) {
+export async function collectCursor(cookie: string, accessToken: string, now = new Date()) {
   const [summary, period, grants] = await Promise.all([
     fetchUsageSummary(cookie),
     fetchCurrentPeriodUsage(cookie).catch((): CurrentPeriodUsage => ({})),
     fetchCreditGrants(accessToken).catch(() => undefined),
   ]);
-  return parseCursor({ summary, period, grants });
+  return parseCursor({ summary, period, grants, now });
 }
 
 export const cursor: Adapter = {
   harness: "cursor",
   name: "Cursor",
   short: "CU",
-  async collect() {
+  async collect(now) {
     const token = await resolveAccessToken();
     if (!token) throw new UnavailableError(NO_SESSION);
     const cookie = sessionCookie(token);
     if (!cookie) throw new UnavailableError(NO_SESSION);
-    return collectCursor(cookie, token);
+    return collectCursor(cookie, token, now);
   },
 };

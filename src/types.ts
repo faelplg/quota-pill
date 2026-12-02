@@ -5,8 +5,8 @@ export interface QuotaWindow {
   label: string;
   /** 0-100, already clamped; null when the source has no limit. */
   usedPct: number | null;
-  /** Balance information excluded from the headline percentage and alerts. */
-  informational?: boolean;
+  /** Prepaid credit balance: exclude from the headline and alerts; use neutral row colors. */
+  creditBalance?: boolean;
   resetsAt?: Date;
   detail?: string;
 }
@@ -48,7 +48,7 @@ export function clampPct(n: number): number {
 
 export function worstPct(report: HarnessReport): number | undefined {
   if (report.status !== "ok" || report.windows.length === 0) return undefined;
-  const percentages = report.windows.filter((w) => !w.informational)
+  const percentages = report.windows.filter((w) => !w.creditBalance)
     .flatMap((w) => w.usedPct === null ? [] : [w.usedPct]);
   return percentages.length ? Math.max(...percentages) : undefined;
 }

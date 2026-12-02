@@ -357,13 +357,12 @@ private struct WindowRow: View {
     let window: QuotaWindow
 
     var body: some View {
-        let level = Level(window.usedPct ?? 0)
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(window.label)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
-                if let pct = window.usedPct {
+                if let pct = window.usedPct, let level = window.level {
                     Text("\(Int(pct.rounded()))%")
                         .monospacedDigit()
                         .foregroundStyle(level.color)
@@ -371,7 +370,7 @@ private struct WindowRow: View {
             }
             .font(.system(size: 12))
 
-            if let pct = window.usedPct {
+            if let pct = window.usedPct, let level = window.level {
                 ProgressBar(fraction: pct / 100, color: level.color)
             }
 

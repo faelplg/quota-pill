@@ -453,7 +453,7 @@ describe("cursor", () => {
       } },
     });
     expect(report.windows).toEqual([
-      { id: "extra", label: "Extra", usedPct: 40, informational: true,
+      { id: "extra", label: "Extra", usedPct: 40,
         detail: "$30.00/$50.00", resetsAt: undefined },
     ]);
   });
@@ -483,6 +483,85 @@ describe("cursor", () => {
     } } }).windows[0]).toMatchObject({ usedPct: 25, detail: "$75.00/$100.00" });
   });
 
+  test("never resurrects explicitly disabled or zero-cap summary budgets", () => {
+    for (const bucket of [
+      { enabled: false, limit: null, used: 0 },
+      { enabled: false, limit: 5000, used: 0 },
+      { enabled: true, limit: 0, used: 0 },
+    ]) {
+      for (const individualLimit of [null, 5000]) {
+        expect(parseCursor({ summary: { individualUsage: { onDemand: bucket } },
+          period: { spendLimitUsage: { individualLimit, individualUsed: 0 } },
+        }).windows).toEqual([]);
+      }
+    }
+    expect(parseCursor({ summary: { teamUsage: { onDemand: { enabled: false } } },
+      period: { spendLimitUsage: { limitType: "team", pooledLimit: 5000, pooledUsed: 1000 } },
+    }).windows).toEqual([]);
+  });
+
+  test("selects pooled period budgets using limitType instead of individual placeholders", () => {
+    for (const limitType of ["team", "pooled"]) {
+      for (const individualLimit of [0, null]) {
+        expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+          limitType, individualLimit, individualUsed: 0,
+          pooledLimit: 5000, pooledUsed: 1000, pooledRemaining: 4000,
+        } } }).windows[0]).toMatchObject({ usedPct: 20, detail: "$40.00/$50.00" });
+      }
+    }
+  });
+
+  test("restores team summary fallback when individual on-demand is unavailable", () => {
+    const report = parseCursor({ summary: {
+      individualUsage: { onDemand: { enabled: false, limit: null, used: 0 } },
+      teamUsage: { onDemand: { enabled: true, limit: 4000, used: 1000 } },
+    }, period: { spendLimitUsage: { individualLimit: 5000, individualUsed: 0 } } });
+    expect(report.windows[0]).toMatchObject({ usedPct: 25, detail: "$30.00/$40.00" });
+  });
+
+  test("keeps period namespaces coherent and routes generic fields by limitType", () => {
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      pooledLimit: null, limit: 5000, used: 1000, remaining: 4000,
+    } } }).windows[0]).toMatchObject({ usedPct: 20, detail: "$40.00/$50.00" });
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      pooledLimit: 10000, pooledUsed: 2000, remaining: 3000,
+    } } }).windows[0]).toMatchObject({ usedPct: 20, detail: "$80.00/$100.00" });
+    const summary = { teamUsage: { onDemand: { enabled: true, limit: 10000, used: 100 } } };
+    expect(parseCursor({ summary, period: { spendLimitUsage: {
+      limitType: "individual", limit: 5000, used: 1000,
+    } } }).windows[0]).toMatchObject({ usedPct: 20, detail: "$40.00/$50.00" });
+    expect(parseCursor({ summary, period: { spendLimitUsage: {
+      limitType: "team", limit: 5000, used: 1000,
+    } } }).windows[0]).toMatchObject({ usedPct: 1, detail: "$99.00/$100.00" });
+  });
+
+  test("does not infer unlimited period spend from a remaining field alone", () => {
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      individualLimit: null, individualRemaining: 0,
+    } } }).windows).toEqual([]);
+    expect(parseCursor({ summary: {}, period: { spendLimitUsage: {
+      limitType: "unknown", limit: 5000, used: 1000,
+    } } }).windows[0]).toMatchObject({ usedPct: 20, detail: "$40.00/$50.00" });
+  });
+
+  test("defaults omitted summary spend to zero but requires period usage evidence", () => {
+    for (const limit of [null, 5000]) {
+      const report = parseCursor({ summary: { individualUsage: {
+        onDemand: { enabled: true, limit },
+      } }, period: {} });
+      expect(report.windows[0]).toMatchObject(limit === null
+        ? { usedPct: null, detail: "$0.00 spent - no limit" }
+        : { usedPct: 0, detail: "$50.00/$50.00" });
+      expect(parseCursor({ summary: {}, period: { spendLimitUsage: { individualLimit: limit } } })
+        .windows).toEqual([]);
+      for (const used of [NaN, Infinity, -1]) {
+        expect(parseCursor({ summary: { individualUsage: { onDemand: { enabled: true, limit, used } } },
+          period: {},
+        }).windows).toEqual([]);
+      }
+    }
+  });
+
   const grant = { totalCents: "1000", remainingCents: "250", expiresAtMs: "1893456000000", displayName: "Promo" };
 
   test("aggregates active grants and drops invalid siblings individually", () => {
@@ -495,8 +574,25 @@ describe("cursor", () => {
     ] } });
     expect(report.windows).toEqual([
       { id: "credits", label: "Credits", usedPct: (1 - 1250 / 3000) * 100,
-        informational: true, detail: "$12.50/$30.00" },
+        creditBalance: true, detail: "$12.50/$30.00" },
     ]);
+  });
+
+  test("includes non-expiring grants and defaults omitted proto3 remainingCents to zero", () => {
+    const report = parseCursor({ summary: {}, period: {}, now, grants: { grants: [
+      { totalCents: "1000", remainingCents: "250" },
+      { totalCents: 1000, remainingCents: 500, expiresAtMs: null },
+      { totalCents: 1000, expiresAtMs: grant.expiresAtMs },
+    ] } });
+    expect(report.windows[0]).toMatchObject({ usedPct: 75, detail: "$7.50/$30.00" });
+    for (const expiresAtMs of ["", "NaN", -1, 0, now.getTime(), 8.64e15 + 1]) {
+      expect(parseCursor({ summary: {}, period: {}, now,
+        grants: { grants: [{ ...grant, expiresAtMs }] },
+      }).windows).toEqual([]);
+    }
+    expect(parseCursor({ summary: {}, period: {}, now,
+      grants: { grants: [{ ...grant, remainingCents: null }] },
+    }).windows).toEqual([]);
   });
 
   test("omits missing and malformed grants while preserving usage", () => {
@@ -509,18 +605,36 @@ describe("cursor", () => {
     }
   });
 
-  test("does not let extra balances drive the headline or alerts", () => {
+  test("keeps capped Extra in the headline and alerts but excludes Credits", () => {
     const parsed = parseCursor({ summary: { individualUsage: {
       plan: { enabled: true, totalPercentUsed: 30 },
       onDemand: { enabled: true, limit: 1000, used: 990 },
     } }, period: {}, grants: { grants: [{ ...grant, remainingCents: 0 }] }, now });
     const report: HarnessReport = { ...parsed, harness: "cursor", name: "Cursor", short: "CU" };
-    expect(worstPct(report)).toBe(30);
-    expect(evaluateAlerts([report], {}).alerts).toEqual([]);
+    expect(worstPct(report)).toBe(99);
+    expect(evaluateAlerts([report], {}).alerts.map(a => a.body)).toEqual(["Extra crossed 95%."]);
     const onlyExtra = { ...report, windows: report.windows.filter(w => w.id !== "plan") };
-    expect(worstPct(onlyExtra)).toBeUndefined();
+    expect(worstPct(onlyExtra)).toBe(99);
+    const onlyCredits = { ...report, windows: report.windows.filter(w => w.id === "credits") };
+    expect(worstPct(onlyCredits)).toBeUndefined();
+    expect(evaluateAlerts([onlyCredits], {}).alerts).toEqual([]);
     expect(evaluateAlerts([{ ...report, windows: [{ id: "extra", label: "Extra", usedPct: null }] }], {}).alerts).toEqual([]);
     expect(evaluateAlerts([{ ...report, windows: [{ id: "plan", label: "Plan", usedPct: 96 }] }], {}).alerts).toHaveLength(1);
+  });
+
+  test("keeps capped Extra threshold alerts and cycle deduplication", () => {
+    const report = (used: number): HarnessReport => ({
+      ...parseCursor({ summary: { individualUsage: {
+        onDemand: { enabled: true, limit: 1000, used },
+      } }, period: {} }), harness: "cursor", name: "Cursor", short: "CU",
+    });
+    const first = evaluateAlerts([report(800)], {});
+    expect(worstPct(report(800))).toBe(80);
+    expect(first.alerts.map(a => a.body)).toEqual(["Extra crossed 80%."]);
+    const repeated = evaluateAlerts([report(900)], first.next);
+    expect(repeated.alerts).toEqual([]);
+    expect(evaluateAlerts([report(950)], repeated.next).alerts.map(a => a.body)).toEqual(["Extra crossed 95%."]);
+    expect(worstPct({ ...report(0), windows: [{ id: "extra", label: "Extra", usedPct: null }] })).toBeUndefined();
   });
 
   test("fetches grants with bearer authentication and fails softly", async () => {
@@ -543,7 +657,7 @@ describe("cursor", () => {
           if (result === "json") return new Response("not json");
           return Response.json(result === "ok" ? { grants: [grant] } : { grants: "invalid" });
         }) as typeof fetch;
-        const report = await collectCursor("fixture-cookie", "fixture-token");
+        const report = await collectCursor("fixture-cookie", "fixture-token", now);
         expect(requests).toHaveLength(1);
         const { url, init } = requests[0]!;
         const headers = new Headers(init?.headers);
@@ -557,6 +671,10 @@ describe("cursor", () => {
         expect(init?.redirect).toBe("manual");
         expect(report.status).toBe("ok");
         expect(report.windows.map(w => w.id)).toEqual(result === "ok" ? ["plan", "credits"] : ["plan"]);
+        if (result === "ok") {
+          const expired = await collectCursor("fixture-cookie", "fixture-token", new Date("2031-01-01"));
+          expect(expired.windows.map(w => w.id)).toEqual(["plan"]);
+        }
       }
     } finally {
       globalThis.fetch = realFetch;
@@ -598,7 +716,7 @@ describe("cursor", () => {
       return new Response("bad request", { status: 400 });
     }) as typeof fetch;
     try {
-      const report = await collectCursor("WorkosCursorSessionToken=x", "fixture-token");
+      const report = await collectCursor("WorkosCursorSessionToken=x", "fixture-token", now);
       expect(report.windows.map((w) => [w.id, w.usedPct, w.detail])).toEqual([["plan", 30, "$14.00/$20.00"]]);
     } finally {
       globalThis.fetch = realFetch;
@@ -611,8 +729,9 @@ describe("cursor", () => {
   });
 
   test("keeps credit grants on unlimited plans", () => {
-    expect(parseCursor({ summary: { isUnlimited: true }, period: {}, grants: { grants: [grant] }, now })
-      .windows.map(w => w.id)).toEqual(["credits"]);
+    const report = parseCursor({ summary: { isUnlimited: true }, period: {}, grants: { grants: [grant] }, now });
+    expect(report.windows.map(w => w.id)).toEqual(["credits"]);
+    expect(report.message).toBe("Unlimited plan.");
   });
 
   test("builds the WorkosCursorSessionToken cookie from the JWT sub", () => {
