@@ -650,6 +650,7 @@ describe("cursor", () => {
             return Response.json(url.endsWith("usage-summary")
               ? { individualUsage: { plan: { enabled: true, totalPercentUsed: 30 } } } : {});
           }
+          if (url.endsWith("/GetUserPrepaidBilling")) return Response.json({});
           requests.push({ url, init });
           if (result === "network") throw new Error("offline");
           if (result === "http") return new Response(null, { status: 403 });

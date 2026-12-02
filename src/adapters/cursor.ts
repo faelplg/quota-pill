@@ -8,6 +8,7 @@ import { clampPct, UnavailableError, type Adapter, type QuotaWindow } from "../t
 const USAGE_SUMMARY_URL = "https://cursor.com/api/usage-summary";
 const CURRENT_PERIOD_URL = "https://cursor.com/api/dashboard/get-current-period-usage";
 const CREDIT_GRANTS_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance";
+const PREPAID_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetUserPrepaidBilling";
 const ORIGIN = "https://cursor.com";
 const AUTH_KEY = "cursorAuth/accessToken";
 const NO_SESSION =
@@ -356,7 +357,12 @@ function int64(value: unknown): number | undefined {
   return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
 }
 
-function grantsWindow(response: unknown, now: Date): QuotaWindow | undefined {
+interface CreditBalance {
+  total: number;
+  remaining: number;
+}
+
+function grantsBalance(response: unknown, now: Date): CreditBalance | undefined {
   if (!record(response) || !Array.isArray(response.grants)) return undefined;
   let total = 0;
   let remaining = 0;
@@ -374,18 +380,45 @@ function grantsWindow(response: unknown, now: Date): QuotaWindow | undefined {
     remaining += left;
   }
   if (!total) return undefined;
+  return { total, remaining };
+}
+
+function prepaidBalance(response: unknown): CreditBalance | undefined {
+  if (!record(response)) return undefined;
+  const total = int64(response.fundedCents);
+  if (total === undefined || total === 0) return undefined;
+  const spent = int64(response.spentCents);
+  // Proto3 may omit zero available credit; require spend evidence before inferring exhaustion.
+  const remaining = response.availableCents === undefined && spent !== undefined && spent >= total
+    ? 0 : int64(response.availableCents);
+  if (remaining === undefined || remaining > total) return undefined;
+  return { total, remaining };
+}
+
+function creditsWindow(prepaid: unknown, grants: unknown, now: Date): QuotaWindow | undefined {
+  const purchased = prepaidBalance(prepaid);
+  const granted = grantsBalance(grants, now);
+  let balance = purchased ?? granted;
+  if (!balance) return undefined;
+  // Assume prepaid and granted credit do not overlap; unverified on an account holding both.
+  if (purchased && granted) {
+    const total = purchased.total + granted.total;
+    const remaining = purchased.remaining + granted.remaining;
+    // Keep the purchased source if the combined amounts would lose integer precision.
+    if ([total, remaining].every(Number.isSafeInteger)) balance = { total, remaining };
+  }
   return {
     id: "credits",
     label: "Credits",
-    usedPct: clampPct((1 - remaining / total) * 100),
+    usedPct: clampPct((1 - balance.remaining / balance.total) * 100),
     creditBalance: true,
-    detail: `${usdFromCents(remaining)}/${usdFromCents(total)}`,
+    detail: `${usdFromCents(balance.remaining)}/${usdFromCents(balance.total)}`,
   };
 }
 
 /** Amounts in the summary are cents. */
-export function parseCursor({ summary, period, grants, now = new Date() }: {
-  summary: UsageSummary; period: CurrentPeriodUsage; grants?: unknown; now?: Date;
+export function parseCursor({ summary, period, grants, prepaid, now = new Date() }: {
+  summary: UsageSummary; period: CurrentPeriodUsage; grants?: unknown; prepaid?: unknown; now?: Date;
 }) {
   const planName = summary.membershipType
     ? PLANS[summary.membershipType] ?? titleCase(summary.membershipType)
@@ -399,7 +432,7 @@ export function parseCursor({ summary, period, grants, now = new Date() }: {
   const extra = extraWindow(summary, period, resetsAt);
   if (extra) windows.push(extra);
 
-  const credits = grantsWindow(grants, now);
+  const credits = creditsWindow(prepaid, grants, now);
   if (credits) windows.push(credits);
   return {
     status: "ok" as const,
@@ -440,37 +473,97 @@ export function fetchUsageSummary(cookie: string): Promise<UsageSummary> {
   return fetchCursor(USAGE_SUMMARY_URL, cookie);
 }
 
-/** A dashboard endpoint: it answers 403 without a same-site Origin. */
-export function fetchCurrentPeriodUsage(cookie: string): Promise<CurrentPeriodUsage> {
-  return fetchCursor(CURRENT_PERIOD_URL, cookie, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: ORIGIN },
-    body: "{}",
-  });
+function errorClass(error: unknown): string {
+  if (error instanceof SyntaxError) return "SyntaxError";
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof DOMException && error.name === "TimeoutError") return "TimeoutError";
+  if (error instanceof DOMException && error.name === "AbortError") return "AbortError";
+  return error instanceof Error ? "Error" : "UnknownError";
 }
 
-/** Use the raw token only at this fixed Cursor URL; never follow redirects. */
-async function fetchCreditGrants(accessToken: string): Promise<unknown> {
-  const response = await fetch(CREDIT_GRANTS_URL, {
+/** Log only fixed outcomes and error classes, never response values or request options. */
+async function fetchSupplemental<T>(
+  request: "current-period" | "GetCreditGrantsBalance" | "GetUserPrepaidBilling",
+  url: string,
+  init: RequestInit,
+  outcome: (value: T) => string,
+): Promise<T> {
+  const debug = process.env.QUOTA_PILL_DEBUG === "1";
+  let status: number | undefined;
+  let httpError = false;
+  const diagnose = (result: () => string, error: string | null) => {
+    if (!debug) return;
+    try {
+      process.stderr.write(`[quota-pill:cursor] ${JSON.stringify({
+        request, status: status ?? null, errorClass: error, outcome: result(),
+      })}\n`);
+    } catch {
+      // Diagnostics must never discard a response or replace a request error.
+    }
+  };
+  try {
+    const response = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(8000) });
+    status = response.status;
+    if (!response.ok) {
+      httpError = true;
+      throw new Error("Cursor supplemental request unavailable.");
+    }
+    const value = (await response.json()) as T;
+    diagnose(() => outcome(value), null);
+    return value;
+  } catch (error) {
+    diagnose(() => "dropped", httpError ? "HttpError" : errorClass(error));
+    throw error;
+  }
+}
+
+/** A dashboard endpoint: it answers 403 without a same-site Origin. */
+export async function fetchCurrentPeriodUsage(cookie: string): Promise<CurrentPeriodUsage> {
+  const period = await fetchSupplemental<CurrentPeriodUsage>("current-period", CURRENT_PERIOD_URL, {
+    method: "POST",
+    headers: { Cookie: cookie, Accept: "application/json", "Content-Type": "application/json", Origin: ORIGIN },
+    body: "{}",
+  }, value => {
+    if (!record(value)) return "no-row:invalid-period";
+    if (periodWindow(value)) return "row:plan";
+    if (extraWindow({}, value, undefined)) return "row:extra";
+    return "no-row:no-usable-period-usage";
+  });
+  return record(period) ? period : {};
+}
+
+function connectRequest(accessToken: string): RequestInit {
+  return {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json",
       "Connect-Protocol-Version": "1" },
     body: "{}",
-    redirect: "manual",
-    signal: AbortSignal.timeout(8000),
+  };
+}
+
+/** Use the raw token only at fixed Cursor URLs; never follow redirects. */
+async function fetchCreditGrants(accessToken: string, now: Date): Promise<unknown> {
+  return fetchSupplemental("GetCreditGrantsBalance", CREDIT_GRANTS_URL, connectRequest(accessToken), grants => {
+    if (!record(grants) || !Array.isArray(grants.grants)) return "no-row:missing-or-invalid-grants";
+    if (!grants.grants.length) return "no-row:no-grants";
+    return grantsBalance(grants, now) ? "row:credits" : "no-row:no-valid-active-grants";
   });
-  if (!response.ok) throw new Error("Cursor credit grants unavailable.");
-  return response.json();
+}
+
+function fetchPrepaidBilling(accessToken: string): Promise<unknown> {
+  return fetchSupplemental("GetUserPrepaidBilling", PREPAID_URL, connectRequest(accessToken), prepaid =>
+    prepaidBalance(prepaid) ? "row:credits" : "no-row:no-valid-prepaid-balance");
 }
 
 /** Supplemental requests fail independently, preserving the summary report. */
 export async function collectCursor(cookie: string, accessToken: string, now = new Date()) {
-  const [summary, period, grants] = await Promise.all([
+  const [summary, period, grants, prepaid] = await Promise.all([
     fetchUsageSummary(cookie),
     fetchCurrentPeriodUsage(cookie).catch((): CurrentPeriodUsage => ({})),
-    fetchCreditGrants(accessToken).catch(() => undefined),
+    fetchCreditGrants(accessToken, now).catch(() => undefined),
+    fetchPrepaidBilling(accessToken).catch(() => undefined),
   ]);
-  return parseCursor({ summary, period, grants, now });
+  return parseCursor({ summary, period, grants, prepaid, now });
 }
 
 export const cursor: Adapter = {
