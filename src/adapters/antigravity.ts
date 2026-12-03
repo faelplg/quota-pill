@@ -24,7 +24,7 @@ const OPEN_APP = "Open Antigravity to read the quota.";
 
 export function parseAntigravity(body: UserStatusResponse) {
   const configs = body.userStatus?.cascadeModelConfigData?.clientModelConfigs ?? [];
-  const byVariant = new Map<string, QuotaWindow>();
+  const byVariant = new Map<string, QuotaWindow & { usedPct: number }>();
   for (const config of configs) {
     const { label, modelId, quotaInfo } = config;
     if (!label || !quotaInfo || config.disabled) continue;

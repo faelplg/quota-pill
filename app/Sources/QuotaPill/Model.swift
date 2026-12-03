@@ -8,9 +8,14 @@ enum ReportStatus: String, Decodable {
 struct QuotaWindow: Decodable, Identifiable, Equatable {
     let id: String
     let label: String
-    let usedPct: Double
+    let usedPct: Double?
+    let creditBalance: Bool?
     let resetsAt: Date?
     let detail: String?
+
+    var level: Level? {
+        usedPct.map { creditBalance == true ? .normal : Level($0) }
+    }
 }
 
 struct HarnessReport: Decodable, Identifiable, Equatable {
@@ -27,7 +32,7 @@ struct HarnessReport: Decodable, Identifiable, Equatable {
 
     var worstPct: Double? {
         guard status == .ok else { return nil }
-        return windows.map(\.usedPct).max()
+        return windows.filter { $0.creditBalance != true }.compactMap(\.usedPct).max()
     }
 }
 

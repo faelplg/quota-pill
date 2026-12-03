@@ -35,13 +35,15 @@ export function evaluateAlerts(reports: HarnessReport[], previous: AlertState) {
       continue;
     }
     for (const window of report.windows) {
+      if (window.creditBalance || window.usedPct === null) continue;
+      const usedPct = window.usedPct;
       const key = cycleKey(report.harness, window.id, window.resetsAt);
       const notified = previous[key] ?? 0;
-      const crossed = THRESHOLDS.filter((t) => window.usedPct >= t).at(-1) ?? 0;
+      const crossed = THRESHOLDS.filter((t) => usedPct >= t).at(-1) ?? 0;
       next[key] = Math.max(notified, crossed);
       if (crossed > notified) {
         alerts.push({
-          title: `${report.name}: ${Math.round(window.usedPct)}% used`,
+          title: `${report.name}: ${Math.round(usedPct)}% used`,
           body: `${window.label} crossed ${crossed}%.`,
         });
       }

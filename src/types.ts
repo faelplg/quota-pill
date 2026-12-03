@@ -3,8 +3,10 @@ export type HarnessId = "copilot" | "codex" | "claude" | "antigravity" | "cursor
 export interface QuotaWindow {
   id: string;
   label: string;
-  /** 0-100, already clamped. */
-  usedPct: number;
+  /** 0-100, already clamped; null when the source has no limit. */
+  usedPct: number | null;
+  /** Prepaid credit balance: exclude from the headline and alerts; use neutral row colors. */
+  creditBalance?: boolean;
   resetsAt?: Date;
   detail?: string;
 }
@@ -46,5 +48,7 @@ export function clampPct(n: number): number {
 
 export function worstPct(report: HarnessReport): number | undefined {
   if (report.status !== "ok" || report.windows.length === 0) return undefined;
-  return Math.max(...report.windows.map((w) => w.usedPct));
+  const percentages = report.windows.filter((w) => !w.creditBalance)
+    .flatMap((w) => w.usedPct === null ? [] : [w.usedPct]);
+  return percentages.length ? Math.max(...percentages) : undefined;
 }

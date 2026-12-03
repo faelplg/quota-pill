@@ -357,19 +357,22 @@ private struct WindowRow: View {
     let window: QuotaWindow
 
     var body: some View {
-        let level = Level(window.usedPct)
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(window.label)
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
-                Text("\(Int(window.usedPct.rounded()))%")
-                    .monospacedDigit()
-                    .foregroundStyle(level.color)
+                if let pct = window.usedPct, let level = window.level {
+                    Text("\(Int(pct.rounded()))%")
+                        .monospacedDigit()
+                        .foregroundStyle(level.color)
+                }
             }
             .font(.system(size: 12))
 
-            ProgressBar(fraction: window.usedPct / 100, color: level.color)
+            if let pct = window.usedPct, let level = window.level {
+                ProgressBar(fraction: pct / 100, color: level.color)
+            }
 
             if window.resetsAt != nil || window.detail != nil {
                 TimelineView(.periodic(from: .now, by: 30)) { context in

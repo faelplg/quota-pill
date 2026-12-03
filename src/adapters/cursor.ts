@@ -7,6 +7,8 @@ import { clampPct, UnavailableError, type Adapter, type QuotaWindow } from "../t
 
 const USAGE_SUMMARY_URL = "https://cursor.com/api/usage-summary";
 const CURRENT_PERIOD_URL = "https://cursor.com/api/dashboard/get-current-period-usage";
+const CREDIT_GRANTS_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCreditGrantsBalance";
+const PREPAID_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetUserPrepaidBilling";
 const ORIGIN = "https://cursor.com";
 const AUTH_KEY = "cursorAuth/accessToken";
 const NO_SESSION =
@@ -45,6 +47,18 @@ export interface CurrentPeriodUsage {
   billingCycleStart?: string;
   billingCycleEnd?: string;
   enabled?: boolean;
+  spendLimitUsage?: {
+    individualLimit?: number | null;
+    individualUsed?: number;
+    individualRemaining?: number;
+    limit?: number | null;
+    used?: number;
+    remaining?: number;
+    pooledLimit?: number | null;
+    pooledUsed?: number;
+    pooledRemaining?: number;
+    limitType?: string;
+  };
   planUsage?: {
     /** Cents; when present, the dashboard's included meter is includedSpend / limit. */
     includedSpend?: number;
@@ -264,40 +278,168 @@ function planWindow(plan: UsageBucket | undefined, resetsAt: Date | undefined): 
   };
 }
 
-function onDemandWindow(bucket: UsageBucket | undefined, resetsAt: Date | undefined): QuotaWindow | undefined {
+function amount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function onDemandWindow(
+  bucket: UsageBucket | undefined, resetsAt: Date | undefined, allowOmittedSpend = true,
+): QuotaWindow | undefined {
   if (!bucket?.enabled) return undefined;
-  const limit = bucket.limit;
-  if (limit == null || limit <= 0) return undefined;
-  const used = bucket.used ?? 0;
-  const remaining = bucket.remaining ?? Math.max(0, limit - used);
+  const { limit, used, remaining } = bucket;
+  if ((used !== undefined && !amount(used)) || (remaining != null && !amount(remaining))) return undefined;
+  if (!allowOmittedSpend && used === undefined && remaining == null) return undefined;
+  if (limit === null) {
+    if (!allowOmittedSpend && used === undefined) return undefined;
+    return {
+      id: "extra",
+      label: "Extra",
+      usedPct: null,
+      resetsAt,
+      detail: `${usdFromCents(used ?? 0)} spent - no limit`,
+    };
+  }
+  if (!amount(limit) || limit === 0) return undefined;
+  const spent = used ?? (remaining != null ? Math.max(0, limit - remaining) : 0);
+  const left = amount(remaining) ? remaining : Math.max(0, limit - spent);
   return {
     id: "extra",
     label: "Extra",
-    usedPct: clampPct((used / limit) * 100),
+    usedPct: clampPct((spent / limit) * 100),
     resetsAt,
-    detail: `${usdFromCents(remaining)}/${usdFromCents(limit)}`,
+    detail: `${usdFromCents(left)}/${usdFromCents(limit)}`,
+  };
+}
+
+function extraWindow(
+  summary: UsageSummary, period: CurrentPeriodUsage, resetsAt: Date | undefined,
+): QuotaWindow | undefined {
+  const individual = summary.individualUsage?.onDemand;
+  const team = summary.teamUsage?.onDemand;
+  // An explicit summary cap of zero is authoritative over stale period values.
+  if (individual?.enabled && individual.limit === 0) return undefined;
+  const usage = period.spendLimitUsage;
+  const type = usage?.limitType;
+  const pooled = type === "team" || type === "pooled";
+  const individualType = type === "individual";
+  const individualAllowed = individual?.enabled !== false;
+  const teamAllowed = team?.enabled !== false && !(team?.enabled && team.limit === 0);
+  const periodResetsAt = epochMs(period.billingCycleEnd) ?? resetsAt;
+  const periodBudgetWindow = (limit: UsageBucket["limit"], used?: number, remaining?: number) =>
+    onDemandWindow({ enabled: true, limit, used, remaining }, periodResetsAt, false);
+  // Keep each namespace intact. Generic fields only inherit scope from limitType.
+  const generic = () => periodBudgetWindow(usage?.limit, usage?.used, usage?.remaining);
+  if (individualAllowed) {
+    const window = onDemandWindow(individual, resetsAt)
+      ?? (!pooled ? periodBudgetWindow(usage?.individualLimit, usage?.individualUsed, usage?.individualRemaining) : undefined)
+      ?? (individualType ? generic() : undefined);
+    if (window) return window;
+    if (!pooled && (usage?.individualLimit === 0 || individualType && usage?.limit === 0)) return undefined;
+  }
+  if (teamAllowed) {
+    const window = onDemandWindow(team, resetsAt)
+      ?? periodBudgetWindow(usage?.pooledLimit, usage?.pooledUsed, usage?.pooledRemaining)
+      ?? (pooled ? generic() : undefined);
+    if (window) return window;
+  }
+  // Without a scope, generic data must not override an explicit disablement.
+  return !pooled && !individualType && individualAllowed && teamAllowed ? generic() : undefined;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Connect JSON may encode int64 as decimal strings. Reject lossy or coerced values. */
+function int64(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !/^\d+$/.test(value))) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+}
+
+interface CreditBalance {
+  total: number;
+  remaining: number;
+}
+
+function grantsBalance(response: unknown, now: Date): CreditBalance | undefined {
+  if (!record(response) || !Array.isArray(response.grants)) return undefined;
+  let total = 0;
+  let remaining = 0;
+  for (const grant of response.grants) {
+    if (!record(grant)) continue;
+    const cap = int64(grant.totalCents);
+    // Proto3 JSON can omit a scalar int64 whose value is zero.
+    const left = grant.remainingCents === undefined ? 0 : int64(grant.remainingCents);
+    const nonExpiring = grant.expiresAtMs === undefined || grant.expiresAtMs === null;
+    const expiry = int64(grant.expiresAtMs);
+    if (cap === undefined || cap === 0 || left === undefined || left > cap) continue;
+    if (!nonExpiring && (expiry === undefined || expiry <= now.getTime() || expiry > 8.64e15)) continue;
+    if (!Number.isSafeInteger(total + cap) || !Number.isSafeInteger(remaining + left)) continue;
+    total += cap;
+    remaining += left;
+  }
+  if (!total) return undefined;
+  return { total, remaining };
+}
+
+function prepaidBalance(response: unknown): CreditBalance | undefined {
+  if (!record(response)) return undefined;
+  const total = int64(response.fundedCents);
+  if (total === undefined || total === 0) return undefined;
+  const spent = int64(response.spentCents);
+  // Proto3 may omit zero available credit; require spend evidence before inferring exhaustion.
+  const remaining = response.availableCents === undefined && spent !== undefined && spent >= total
+    ? 0 : int64(response.availableCents);
+  if (remaining === undefined || remaining > total) return undefined;
+  return { total, remaining };
+}
+
+function creditsWindow(prepaid: unknown, grants: unknown, now: Date): QuotaWindow | undefined {
+  const purchased = prepaidBalance(prepaid);
+  const granted = grantsBalance(grants, now);
+  let balance = purchased ?? granted;
+  if (!balance) return undefined;
+  // Assume prepaid and granted credit do not overlap; unverified on an account holding both.
+  if (purchased && granted) {
+    const total = purchased.total + granted.total;
+    const remaining = purchased.remaining + granted.remaining;
+    // Keep the purchased source if the combined amounts would lose integer precision.
+    if ([total, remaining].every(Number.isSafeInteger)) balance = { total, remaining };
+  }
+  return {
+    id: "credits",
+    label: "Credits",
+    usedPct: clampPct((1 - balance.remaining / balance.total) * 100),
+    creditBalance: true,
+    detail: `${usdFromCents(balance.remaining)}/${usdFromCents(balance.total)}`,
   };
 }
 
 /** Amounts in the summary are cents. */
-export function parseCursor({ summary, period }: { summary: UsageSummary; period: CurrentPeriodUsage }) {
+export function parseCursor({ summary, period, grants, prepaid, now = new Date() }: {
+  summary: UsageSummary; period: CurrentPeriodUsage; grants?: unknown; prepaid?: unknown; now?: Date;
+}) {
   const planName = summary.membershipType
     ? PLANS[summary.membershipType] ?? titleCase(summary.membershipType)
     : undefined;
-  if (summary.isUnlimited) {
-    return { status: "ok" as const, plan: planName, windows: [] as QuotaWindow[], message: "Unlimited plan." };
-  }
 
   const resetsAt = summary.billingCycleEnd ? new Date(summary.billingCycleEnd) : undefined;
   const windows: QuotaWindow[] = [];
-  const plan = periodWindow(period) ?? planWindow(summary.individualUsage?.plan, resetsAt);
+  const plan = summary.isUnlimited ? undefined : periodWindow(period) ?? planWindow(summary.individualUsage?.plan, resetsAt);
   if (plan) windows.push(plan);
 
-  const extra = onDemandWindow(summary.individualUsage?.onDemand, resetsAt)
-    ?? onDemandWindow(summary.teamUsage?.onDemand, resetsAt);
+  const extra = extraWindow(summary, period, resetsAt);
   if (extra) windows.push(extra);
 
-  return { status: "ok" as const, plan: planName, windows };
+  const credits = creditsWindow(prepaid, grants, now);
+  if (credits) windows.push(credits);
+  return {
+    status: "ok" as const,
+    plan: planName,
+    windows,
+    ...(summary.isUnlimited ? { message: "Unlimited plan." } : {}),
+  };
 }
 
 function titleCase(value: string): string {
@@ -331,33 +473,108 @@ export function fetchUsageSummary(cookie: string): Promise<UsageSummary> {
   return fetchCursor(USAGE_SUMMARY_URL, cookie);
 }
 
+function errorClass(error: unknown): string {
+  if (error instanceof SyntaxError) return "SyntaxError";
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof DOMException && error.name === "TimeoutError") return "TimeoutError";
+  if (error instanceof DOMException && error.name === "AbortError") return "AbortError";
+  return error instanceof Error ? "Error" : "UnknownError";
+}
+
+/** Log only fixed outcomes and error classes, never response values or request options. */
+async function fetchSupplemental<T>(
+  request: "current-period" | "GetCreditGrantsBalance" | "GetUserPrepaidBilling",
+  url: string,
+  init: RequestInit,
+  outcome: (value: T) => string,
+): Promise<T> {
+  const debug = process.env.QUOTA_PILL_DEBUG === "1";
+  let status: number | undefined;
+  let httpError = false;
+  const diagnose = (result: () => string, error: string | null) => {
+    if (!debug) return;
+    try {
+      process.stderr.write(`[quota-pill:cursor] ${JSON.stringify({
+        request, status: status ?? null, errorClass: error, outcome: result(),
+      })}\n`);
+    } catch {
+      // Diagnostics must never discard a response or replace a request error.
+    }
+  };
+  try {
+    const response = await fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(8000) });
+    status = response.status;
+    if (!response.ok) {
+      httpError = true;
+      throw new Error("Cursor supplemental request unavailable.");
+    }
+    const value = (await response.json()) as T;
+    diagnose(() => outcome(value), null);
+    return value;
+  } catch (error) {
+    diagnose(() => "dropped", httpError ? "HttpError" : errorClass(error));
+    throw error;
+  }
+}
+
 /** A dashboard endpoint: it answers 403 without a same-site Origin. */
-export function fetchCurrentPeriodUsage(cookie: string): Promise<CurrentPeriodUsage> {
-  return fetchCursor(CURRENT_PERIOD_URL, cookie, {
+export async function fetchCurrentPeriodUsage(cookie: string): Promise<CurrentPeriodUsage> {
+  const period = await fetchSupplemental<CurrentPeriodUsage>("current-period", CURRENT_PERIOD_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Origin: ORIGIN },
+    headers: { Cookie: cookie, Accept: "application/json", "Content-Type": "application/json", Origin: ORIGIN },
     body: "{}",
+  }, value => {
+    if (!record(value)) return "no-row:invalid-period";
+    if (periodWindow(value)) return "row:plan";
+    if (extraWindow({}, value, undefined)) return "row:extra";
+    return "no-row:no-usable-period-usage";
+  });
+  return record(period) ? period : {};
+}
+
+function connectRequest(accessToken: string): RequestInit {
+  return {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1" },
+    body: "{}",
+  };
+}
+
+/** Use the raw token only at fixed Cursor URLs; never follow redirects. */
+async function fetchCreditGrants(accessToken: string, now: Date): Promise<unknown> {
+  return fetchSupplemental("GetCreditGrantsBalance", CREDIT_GRANTS_URL, connectRequest(accessToken), grants => {
+    if (!record(grants) || !Array.isArray(grants.grants)) return "no-row:missing-or-invalid-grants";
+    if (!grants.grants.length) return "no-row:no-grants";
+    return grantsBalance(grants, now) ? "row:credits" : "no-row:no-valid-active-grants";
   });
 }
 
-/** The summary alone still yields a report, so a failing period request only drops its window. */
-export async function collectCursor(cookie: string) {
-  const [summary, period] = await Promise.all([
+function fetchPrepaidBilling(accessToken: string): Promise<unknown> {
+  return fetchSupplemental("GetUserPrepaidBilling", PREPAID_URL, connectRequest(accessToken), prepaid =>
+    prepaidBalance(prepaid) ? "row:credits" : "no-row:no-valid-prepaid-balance");
+}
+
+/** Supplemental requests fail independently, preserving the summary report. */
+export async function collectCursor(cookie: string, accessToken: string, now = new Date()) {
+  const [summary, period, grants, prepaid] = await Promise.all([
     fetchUsageSummary(cookie),
     fetchCurrentPeriodUsage(cookie).catch((): CurrentPeriodUsage => ({})),
+    fetchCreditGrants(accessToken, now).catch(() => undefined),
+    fetchPrepaidBilling(accessToken).catch(() => undefined),
   ]);
-  return parseCursor({ summary, period });
+  return parseCursor({ summary, period, grants, prepaid, now });
 }
 
 export const cursor: Adapter = {
   harness: "cursor",
   name: "Cursor",
   short: "CU",
-  async collect() {
+  async collect(now) {
     const token = await resolveAccessToken();
     if (!token) throw new UnavailableError(NO_SESSION);
     const cookie = sessionCookie(token);
     if (!cookie) throw new UnavailableError(NO_SESSION);
-    return collectCursor(cookie);
+    return collectCursor(cookie, token, now);
   },
 };
